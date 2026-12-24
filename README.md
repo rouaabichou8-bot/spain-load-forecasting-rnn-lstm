@@ -23,7 +23,10 @@ Kaggle "Hourly energy demand generation and weather" (ENTSO-E, REE, Open Weather
 and place them in data/raw/.
 
 ## Setup
-pip install -r requirements.txt
+Python 3.12 is required (TensorFlow does not support Python 3.14 yet).
 
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
 ## Demo
 Link: to be added.
