@@ -2,9 +2,16 @@
 
 Task: at the end of a day (23:00 Madrid time) look at the last `window` hours
 and predict the mean load of each of the next 7 days (7 outputs).
+
+Inputs of the models:
+  * X: the last `window` hours (load, weather, calendar)           -> (n, window, n_features)
+  * F: calendar of the 7 FUTURE days (is_holiday, is_weekend).     -> (n, 7, 2)
+       Calendars are known in advance, so this is not leakage.
+       Future weather and future load are NEVER given to the model.
 """
 import numpy as np
 import pandas as pd
+from dateutil.easter import easter
 
 from src.data import RAW_DIR, load_clean_dataset
 
@@ -17,7 +24,20 @@ PERIODS = {
     "test": ("2018-01-01", "2018-12-31"),
 }
 CALENDAR_COLS = ["hour_sin", "hour_cos", "dow_sin", "dow_cos",
-                 "doy_sin", "doy_cos", "is_weekend"]
+                 "doy_sin", "doy_cos", "is_weekend", "is_holiday"]
+FUTURE_COLS = ["is_holiday", "is_weekend"]
+
+
+def spain_holidays(years):
+    """Main Spanish holidays: fixed national dates + Holy Thursday and Good Friday."""
+    days = set()
+    for y in years:
+        for month, day in [(1, 1), (1, 6), (5, 1), (8, 15), (10, 12), (11, 1), (12, 6), (12, 8), (12, 25)]:
+            days.add(pd.Timestamp(year=y, month=month, day=day))
+        e = pd.Timestamp(easter(y))
+        days.add(e - pd.Timedelta(days=3))   # Holy Thursday (most regions)
+        days.add(e - pd.Timedelta(days=2))   # Good Friday
+    return days
 
 
 def add_calendar_features(df):
@@ -32,6 +52,8 @@ def add_calendar_features(df):
     out["doy_sin"] = np.sin(2 * np.pi * idx.dayofyear / 365.25)
     out["doy_cos"] = np.cos(2 * np.pi * idx.dayofyear / 365.25)
     out["is_weekend"] = (idx.dayofweek >= 5).astype(float)
+    holidays = spain_holidays(range(idx.year.min(), idx.year.max() + 1))
+    out["is_holiday"] = idx.normalize().tz_localize(None).isin(holidays).astype(float)
     return out
 
 
@@ -62,18 +84,20 @@ def origin_positions(index, period, window, stride):
     return pos
 
 
-def make_windows(values, load, tso, pos, window):
-    """Build X (inputs), y (7 daily means), naive and TSO baselines (in MW)."""
+def make_windows(values, load, tso, future_cal, pos, window):
+    """Build X (inputs), F (future calendar), y (7 daily means), baselines (in MW)."""
     X = values[pos[:, None] + np.arange(-window + 1, 1)]                  # (n, window, F)
-    y = load[pos[:, None] + 1 + np.arange(HORIZON_HOURS)].reshape(len(pos), 7, 24).mean(2)
+    block = lambda arr: arr[pos[:, None] + 1 + np.arange(HORIZON_HOURS)]
+    y = block(load).reshape(len(pos), 7, 24).mean(2)
+    F = block(future_cal).reshape(len(pos), 7, 24, -1).mean(2)            # (n, 7, 2)
     # naive: the same hours one week earlier = the last 168 hours, averaged per 24h block
     naive = load[pos[:, None] - HORIZON_HOURS + 1 + np.arange(HORIZON_HOURS)].reshape(len(pos), 7, 24).mean(2)
     tso_day1 = tso[pos[:, None] + 1 + np.arange(24)].mean(1)              # TSO forecast, day 1 only
-    return X.astype(np.float32), y, naive, tso_day1
+    return X.astype(np.float32), F.astype(np.float32), y, naive, tso_day1
 
 
 def prepare_data(window=168, use_weather=True, stride_train=3, stride_eval=24, raw_dir=RAW_DIR):
-    """Return a dict with scaled X/y for train/val/test + MW baselines + scaler stats."""
+    """Return a dict with scaled X/F/y for train/val/test + MW baselines + scaler stats."""
     df = add_calendar_features(load_clean_dataset(raw_dir))
     cols = get_feature_columns(df, use_weather)
 
@@ -82,14 +106,16 @@ def prepare_data(window=168, use_weather=True, stride_train=3, stride_eval=24, r
     mean, std = train_rows.mean(), train_rows.std().replace(0, 1.0)
     scaled = ((df[cols] - mean) / std).values
     load_mw, tso_mw = df["load"].values, df["tso_forecast"].values
+    future_cal = df[FUTURE_COLS].values                      # raw 0/1 flags, not scaled
     load_mean, load_std = float(mean["load"]), float(std["load"])
 
     out = {"features": cols, "load_mean": load_mean, "load_std": load_std, "window": window}
     for name, period in PERIODS.items():
         stride = stride_train if name == "train" else stride_eval
         pos = origin_positions(df.index, period, window, stride)
-        X, y, naive, tso1 = make_windows(scaled, load_mw, tso_mw, pos, window)
+        X, F, y, naive, tso1 = make_windows(scaled, load_mw, tso_mw, future_cal, pos, window)
         out[f"X_{name}"] = X
+        out[f"F_{name}"] = F
         out[f"y_{name}"] = ((y - load_mean) / load_std).astype(np.float32)   # scaled target
         out[f"y_{name}_mw"] = y                                              # target in MW
         out[f"naive_{name}_mw"] = naive
